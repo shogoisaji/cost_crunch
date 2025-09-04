@@ -1,0 +1,159 @@
+asyncapi: 2.0.0
+info:
+  title: Cost Crunch WebSocket API (Host)
+  version: 1.1.0
+
+servers:
+  production:
+    url: wss://cost-crunch.example.com/rooms/{roomId}/host/ws
+    protocol: wss
+    variables:
+      roomId:
+        default: '123'
+
+channels:
+  '/rooms/{roomId}/host/ws':
+    subscribe:
+      summary: Messages sent from the server to the host client.
+      messages:
+        - $ref: '#/components/messages/welcome'
+        - $ref: '#/components/messages/progress'
+        - $ref: '#/components/messages/result'
+        - $ref: '#/components/messages/error'
+        - $ref: '#/components/messages/pong'
+    publish:
+      summary: Messages sent from the host client to the server.
+      messages:
+        - $ref: '#/components/messages/start'
+        - $ref: '#/components/messages/lock'
+        - $ref: '#/components/messages/ping'
+
+components:
+  messages:
+    welcome:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [welcome]
+          payload:
+            type: object
+            properties:
+              roomId:
+                type: string
+              status:
+                type: string
+                enum: [lobby, collecting, locked, finished]
+              deadlineAt:
+                type: number
+    progress:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [progress]
+          payload:
+            type: object
+            properties:
+              totalPlayers:
+                type: number
+              guessesReceived:
+                type: number
+              timeLeftSec:
+                type: number
+    result:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [result]
+          payload:
+            type: object
+            properties:
+              ranking:
+                type: array
+                items:
+                  type: object
+                  properties:
+                    playerId:
+                      type: string
+                    nickname:
+                      type: string
+                    amount:
+                      type: number
+                    diff:
+                      type: number
+                    overflow:
+                      type: boolean
+                    place:
+                      type: number
+              winner:
+                type: object
+                properties:
+                  playerId:
+                    type: string
+                  reason:
+                    type: string
+                    enum: [closest, all_overflow, tie_break]
+    error:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [error]
+          payload:
+            type: object
+            properties:
+              code:
+                type: string
+              message:
+                type: string
+    pong:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [pong]
+          payload:
+            type: object
+            properties:
+              t:
+                type: number
+    start:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [start]
+          payload:
+            type: object
+            properties:
+              deadlineMs:
+                type: number
+              targetAmountHash:
+                type: string
+    lock:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [lock]
+    ping:
+      payload:
+        type: object
+        properties:
+          type:
+            type: string
+            enum: [ping]
+          payload:
+            type: object
+            properties:
+              t:
+                type: number

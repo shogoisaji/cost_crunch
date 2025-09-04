@@ -1,0 +1,107 @@
+openapi: 3.0.0
+info:
+  title: Cost Crunch REST API
+  version: 1.1.0
+paths:
+  /rooms:
+    post:
+      summary: Create a new game room
+      security:
+        - hostToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                timerSeconds: 
+                  type: number
+                pinEnabled:
+                  type: boolean
+      responses:
+        '200':
+          description: Room created successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  roomId: 
+                    type: string
+                  pin:
+                    type: string
+                  joinUrl:
+                    type: string
+                  joinToken:
+                    type: string
+  /rooms/{roomId}/guesses:
+    post:
+      summary: Submit a guess for a room
+      parameters:
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                playerId:
+                  type: string
+                nickname:
+                  type: string
+                amount:
+                  type: number
+                joinToken:
+                  type: string
+                pin:
+                  type: string
+      responses:
+        '204':
+          description: Guess submitted successfully
+  /rooms/{roomId}/lock:
+    post:
+      summary: Lock a room to prevent further guesses
+      security:
+        - hostToken: []
+      parameters:
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Room locked successfully
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [locked]
+  /healthz:
+    get:
+      summary: Health check endpoint
+      responses:
+        '200':
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok:
+                    type: boolean
+components:
+  securitySchemes:
+    hostToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT

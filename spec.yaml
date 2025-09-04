@@ -1,0 +1,359 @@
+app_spec:
+  name: "Cost Crunch"
+  version: "1.1.0"
+  locale_default: "ja-JP"
+  timezone_default: "Asia/Tokyo"
+  summary: "ホストはiOSアプリで金額入力・QR提示・進行/結果発表。プレイヤーはQR/リンクからWebで予想金額を一度POSTして完了（結果はホストのみ閲覧）。"
+  non_persistent_policy: "永続DBは使わない。サーバ側はDurable Objectsの一時ストレージのみを使用し、ラウンド終了で完全削除。履歴はホストiOS側のみ保存。"
+
+platforms:
+  ios_host:
+    os: "iOS 16+"
+    roles:
+      - "ルーム作成・管理"
+      - "QR生成・提示"
+      - "実額（正解）入力・秘匿保持"
+      - "締切開始/強制締切/結果発表"
+      - "結果のローカル保存（履歴）"
+    capabilities:
+      qr_scan: "AVFoundationでURL/トークン付きQRを読み取り（ホスト側は提示が主）"
+      universal_links: "アプリ保有時はアプリ、非保有時はWebへフォールバック"
+      local_persistence: "CoreData/SQLite/ファイルで試合履歴を保存（サーバには残さない）"
+      network: "WebSocketクライアント/HTTPS RESTクライアント"
+  web_player:
+    hosting: "Cloudflare Pages / Workers配信"
+    build: "Vite"
+    roles:
+      - "ルーム参加（QR/リンク/PIN）"
+      - "ニックネーム入力・予想送信（POSTのみ）"
+      - "送信完了画面の表示（結果表示なし）"
+    pwa_optional:
+      enabled: true
+      web_push_ios_16_4_plus: false # 結果はホストのみ表示のため既定OFF
+    network: "HTTPS RESTクライアント（POSTのみ）"
+
+architecture:
+  frontend:
+    framework: "任意（React/Vue/Svelte等）"
+    bundler: "Vite"
+    deploy: "Cloudflare Pages もしくは Workers + Vite プラグイン"
+    routes:
+      - path: "/"
+        description: "ランディング/参加導線"
+      - path: "/join"
+        description: "PIN/トークン入力→参加"
+      - path: "/room/:roomId"
+        description: "参加UI（予想入力→送信完了表示）"
+  backend:
+    edge_runtime: "Cloudflare Workers"
+    coordination: "Cloudflare Durable Objects（ルーム単位）"
+    realtime:
+      host: "WebSockets（ホスト専用）"
+      player: "なし（HTTP POSTのみ）"
+    scheduling: "DO Alarmsで締切・自動破棄"
+    bot_protection: "Cloudflare Turnstile（参加フォーム/POST前検証）"
+    secrets: "環境変数/シークレット（署名鍵・Turnstile秘密鍵等）"
+  persistence_policy:
+    use_long_term_db: false
+    temporary_storage: "Durable Object Storage（強整合）"
+    purge_points:
+      - "ラウンド集計直後"
+      - "ルーム終了（手動/アラーム）"
+  data_ownership:
+    server_side: "ラウンド進行中の一時データのみ"
+    host_device: "試合履歴・ラウンド結果の完全保存先"
+
+gameplay:
+  rule_name: "Price-Is-Right方式ニアピン（超過失格）"
+  target_definition: "実額P（ホスト入力／サーバ未送信）"
+  winner_criteria: "全予想b_iのうち b_i ≤ P を満たす中で (P - b_i) が最小"
+  all_overflow_behavior: "全員オーバーの場合は勝者なし→再ラウンド or 救済ラウンド"
+  tie_breaker:
+    primary: "先着（createdAtの早い方）"
+    secondary: "同時刻なら乱数またはPIN順"
+
+identifiers_and_tokens:
+  room_id:
+    type: "string"
+    generation: "Worker側でULID/UUID/短ID"
+  pin_code:
+    digits: 6
+    ttl_seconds: 300
+    purpose: "手入力参加用/QR不調時のバックアップ"
+  join_token:
+    type: "JWT/署名トークン"
+    claims: ["roomId", "exp", "nonce"]
+    ttl_seconds: 300
+    transport: "QRのURLクエリ/短縮URL"
+  player_id:
+    type: "短ID（クライアント生成可）"
+    uniqueness: "room内ユニーク"
+
+linking_and_qr:
+  universal_links:
+    enabled: true
+    behavior: "アプリ導入時はアプリへ、未導入はWebへ"
+  qr_code:
+    content: "HTTPS参加URL + join_token"
+    display: "ホストiOSのロビー画面に大きく提示"
+  fallback:
+    pin_entry: "Webの/joinでPIN + ニックネーム入力"
+
+security:
+  bot_protection:
+    turnstile:
+      apply_on:
+        - "参加フォーム送信"
+        - "予想POST送信"
+  authz:
+    room_membership: "join_token/PIN検証後にPOST許可"
+    host_actions: "ホスト署名ヘッダ or Host専用トークン required"
+  transport:
+    tls: "HTTPS/WSSのみ"
+  rate_limits:
+    per_ip:
+      join_attempts_per_min: 30
+      guess_posts_per_min: 20
+    per_room:
+      post_burst_per_second: 100
+  privacy:
+    pii: "ニックネームのみ（メール/電話等は収集しない）"
+    retention: "サーバ側は進行中のみ。終了後即削除。"
+
+durable_object_design:
+  namespace: "ROOM"
+  sharding: "roomIdで単一インスタンスにルーティング"
+  responsibilities:
+    - "HTTP終端（予想POST受理）"
+    - "ホストWS終端・進行/結果ブロードキャスト"
+    - "予想の冪等保存（playerIdキー）"
+    - "タイマー/締切（Alarms）"
+    - "集計・結果ブロードキャスト"
+    - "終了時の一時データ完全削除"
+  storage_layout:
+    keys:
+      - prefix: "guess:{playerId}"
+        value: "{ amount:number, at:number, nickname:string }"
+      - key: "meta:status"
+        value: "{ status:'lobby'|'collecting'|'locked'|'finished' }"
+      - key: "meta:deadline"
+        value: "{ at:number }"
+    # 実額Pはホスト端末のみ保持（サーバ側に保存しない）
+  alarms:
+    on_deadline: "alarm()で集計→結果をホストWSへ→ストレージPurge"
+    on_idle_cleanup: "一定時間無通信でルーム自動終了（任意）"
+
+host_websocket_contracts:
+  endpoint: "GET /rooms/:roomId/host/ws （Upgrade: websocket）"
+  client_to_server:
+    - type: "start"
+      payload:
+        deadlineMs: "number"
+        # 実額は送らない。必要ならコミットメントハッシュのみ
+        targetAmountHash: "string|null"
+    - type: "lock"
+      payload: {}
+    - type: "ping"
+      payload: { t: "number" }
+  server_to_client:
+    - type: "welcome"
+      payload:
+        roomId: "string"
+        status: "lobby|collecting|locked|finished"
+        deadlineAt: "number|null"
+    - type: "progress"
+      payload:
+        totalPlayers: "number"
+        guessesReceived: "number"
+        timeLeftSec: "number|null"
+    - type: "result"
+      payload:
+        ranking:
+          - playerId: "string"
+            nickname: "string"
+            amount: "number"
+            diff: "number"
+            overflow: "boolean"
+            place: "number"
+        winner:
+          playerId: "string|null"
+          reason: "closest|all_overflow|tie_break"
+    - type: "error"
+      payload:
+        code: "string"
+        message: "string"
+    - type: "pong"
+      payload: { t: "number" }
+
+rest_api:
+  base: "/"
+  endpoints:
+    - method: "POST"
+      path: "/rooms"
+      auth: "Host専用トークン"
+      body:
+        timerSeconds: "number"
+        pinEnabled: "boolean"
+      resp:
+        roomId: "string"
+        pin: "string"
+        joinUrl: "string"
+        joinToken: "string"
+    - method: "POST"
+      path: "/rooms/:roomId/guesses"
+      auth: "なし（Turnstile+token/PIN検証）"
+      body:
+        playerId: "string"
+        nickname: "string"
+        amount: "number (>=0)"
+        joinToken: "string|null"
+        pin: "string|null"
+      resp:
+        status: 204 # 本文なしで即時応答
+    - method: "POST"
+      path: "/rooms/:roomId/lock"
+      auth: "Host専用トークン"
+      resp: { status: "locked" }
+    - method: "GET"
+      path: "/healthz"
+      resp: { ok: true }
+
+data_models:
+  room_meta:
+    roomId: "string"
+    status: "lobby|collecting|locked|finished"
+    pin: "string"
+    deadlineAt: "number"
+    createdAt: "number"
+  player:
+    playerId: "string"
+    nickname: "string"
+    joinedAt: "number"
+  guess:
+    playerId: "string"
+    nickname: "string"
+    amount: "number"
+    createdAt: "number"
+    locked: "boolean"
+  result:
+    ranking_item:
+      playerId: "string"
+      nickname: "string"
+      amount: "number"
+      diff: "number"
+      overflow: "boolean"
+      place: "number"
+
+flows:
+  host_flow:
+    - "iOSで新規ゲーム→実額Pをローカル保存（サーバ未送信）"
+    - "ルーム作成API→roomId/pin/joinUrl/QR生成→提示"
+    - "開始ボタンで締切タイマー開始（DOにstart送信）"
+    - "締切到達/手動ロック→集計→結果受信→一斉発表（ホストのみ）"
+    - "結果をiOSローカルに保存→次ラウンドへ"
+  player_flow:
+    - "QR/リンク→参加ページ→Turnstile検証→ニックネーム入力"
+    - "PIN or joinToken確認後、POST /rooms/:id/guesses に送信"
+    - "送信完了画面で終了（結果はホスト画面でのみ表示）"
+  reconnection:
+    policy: "POSTは冪等（同一playerIdの重複は拒否または上書き不可）"
+    behavior: "再送時は同一playerId+nonceで検出"
+  end_of_round:
+    do_actions:
+      - "集計"
+      - "結果をホストWSへブロードキャスト"
+      - "ストレージ削除"
+    host_actions:
+      - "ローカル保存"
+      - "次ラウンド or ルーム終了"
+
+scoring:
+  algorithm:
+    filter: "valid = b_i ≤ P"
+    winner: "min(P - b_i) among valid"
+    all_overflow: "winner=null, reason=all_overflow"
+    tie_break:
+      order: ["createdAt昇順", "乱数/固定ルール"]
+  exposure:
+    reveal_timing: "ホストで一斉公開（プレイヤーには非表示）"
+    pre_reveal_visibility: "他人の予想は非表示"
+
+ui_and_experience:
+  host_screens:
+    - "ホーム（新規/履歴）"
+    - "金額入力（P）"
+    - "ロビー（QR/PIN/参加数/タイマー）"
+    - "進行中（到着数/残り時間/ロック）"
+    - "結果発表（順位・誤差・演出）"
+  player_screens:
+    - "参加（ニックネーム/PIN）"
+    - "予想入力"
+    - "送信完了（結果はホスト画面をご覧ください）"
+  feedback:
+    sfx: "送信/発表/勝利ジングル（ホスト側中心）"
+    animations: "結果演出はホスト側中心"
+
+limits_and_constraints:
+  players_per_room_max: 50
+  guess_updates_per_player: 1
+  http_post_body_max_bytes: 4096
+  room_lifetime_minutes: 120
+  idle_timeout_minutes: 15
+
+error_handling:
+  codes:
+    - code: "ROOM_NOT_FOUND"
+      action: "トップへ誘導"
+    - code: "ROOM_LOCKED"
+      action: "結果待ち案内（プレイヤー側）"
+    - code: "INVALID_TOKEN"
+      action: "再参加を案内"
+    - code: "RATE_LIMITED"
+      action: "クールダウン表示"
+    - code: "OVER_CAPACITY"
+      action: "人数制限エラー"
+    - code: "ALREADY_GUESSED"
+      action: "上書き不可の案内"
+
+observability:
+  metrics:
+    - "rooms_created_total"
+    - "guess_posts_total"
+    - "host_ws_connections_active"
+    - "result_publish_latency_ms"
+    - "alarm_trigger_count"
+  logs:
+    pii_free: true
+    fields: ["roomId", "event", "count", "latencyMs", "errorCode"]
+
+deployment:
+  environments:
+    - name: "dev"
+      do_namespace: "ROOM_DEV"
+      turnstile_site_key: "env"
+      turnstile_secret_key: "secret"
+    - name: "prod"
+      do_namespace: "ROOM_PROD"
+      secrets: ["HOST_TOKEN_SIGN_KEY", "TURNSTILE_SECRET"]
+  ci_cd:
+    pages: "Git pushでビルド/プレビュー"
+    workers: "wranglerでデプロイ"
+
+testing:
+  unit:
+    - "集計アルゴリズム（境界/同差/全員オーバー）"
+    - "トークン検証"
+  integration:
+    - "予想POST→締切→発表（ホストWS受信）の一連"
+    - "Alarmsによる自動締切"
+  load:
+    - "同時30-50接続のPOST集中（締切直前）"
+    - "ホストWSへの結果配信の遅延測定"
+
+future_extensions:
+  features:
+    - "連続ラウンドのストリーク/ボーナス"
+    - "チーム戦"
+    - "結果の画像シェア生成（ホスト側）"
+  ops:
+    - "結果の署名付きログ（不正検証用、ホスト端末保存）"
